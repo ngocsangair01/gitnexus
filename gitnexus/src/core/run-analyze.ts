@@ -35,6 +35,7 @@ import type { CachedEmbedding } from './embeddings/types.js';
 import { generateAIContextFiles } from '../cli/ai-context.js';
 import { EMBEDDING_TABLE_NAME } from './lbug/schema.js';
 import { STALE_HASH_SENTINEL } from './lbug/schema.js';
+import { retryRemove } from './platform/fs-utils.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -259,16 +260,32 @@ export async function runFullAnalysis(
   progress('lbug', 60, 'Loading into LadybugDB...');
 
   await closeLbug();
+  // On Windows, native file handles may not be released synchronously after
+  // closeLbug() returns. A short delay lets the OS finish releasing them
+  // before we attempt to delete the database files.
+  if (process.platform === 'win32') {
+    await new Promise((r) => setTimeout(r, 200));
+  }
   const lbugFiles = [lbugPath, `${lbugPath}.wal`, `${lbugPath}.lock`];
   for (const f of lbugFiles) {
     try {
-      await fs.rm(f, { recursive: true, force: true });
-    } catch {
-      /* swallow */
+      await retryRemove(f);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`Warning: could not remove ${f}: ${msg}`);
     }
   }
 
-  await initLbug(lbugPath);
+  try {
+    await initLbug(lbugPath);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const hint =
+      process.platform === 'win32'
+        ? ' On Windows, this can happen if another process (or antivirus) holds the database file. Try closing other GitNexus instances and running again.'
+        : '';
+    throw new Error(`Failed to initialize LadybugDB at ${lbugPath}: ${msg}.${hint}`);
+  }
   try {
     // All work after initLbug is wrapped in try/finally to ensure closeLbug()
     // is called even if an error occurs — the module-level singleton DB handle

@@ -18,6 +18,7 @@ import { streamAllCSVsToDisk } from './csv-generator.js';
 import type { CachedEmbedding } from '../embeddings/types.js';
 import { extensionManager, type ExtensionEnsureOptions } from './extension-loader.js';
 import { isVectorExtensionSupportedByPlatform } from '../platform/capabilities.js';
+import { retryRemove } from '../platform/fs-utils.js';
 
 // ---------------------------------------------------------------------------
 // Relationship CSV splitting — extracted for testability (PR #818)
@@ -316,6 +317,16 @@ const doInitLbug = async (dbPath: string) => {
   // Ensure parent directory exists
   const parentDir = path.dirname(dbPath);
   await fs.mkdir(parentDir, { recursive: true });
+
+  // Remove stale auxiliary files from a prior crashed run — on Windows these
+  // can prevent LadybugDB from opening the database.
+  for (const suffix of ['.wal', '.lock']) {
+    try {
+      await retryRemove(`${dbPath}${suffix}`, { recursive: false });
+    } catch {
+      /* best-effort */
+    }
+  }
 
   db = new lbug.Database(dbPath);
   conn = new lbug.Connection(db);
@@ -1041,13 +1052,19 @@ export const closeLbug = async (): Promise<void> => {
   if (conn) {
     try {
       await conn.close();
-    } catch {}
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`GitNexus: warning closing LadybugDB connection: ${msg}`);
+    }
     conn = null;
   }
   if (db) {
     try {
       await db.close();
-    } catch {}
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`GitNexus: warning closing LadybugDB database: ${msg}`);
+    }
     db = null;
   }
   currentDbPath = null;
